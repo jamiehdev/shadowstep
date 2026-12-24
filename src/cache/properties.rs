@@ -506,15 +506,37 @@ fn stored_response(elapsed: Duration, ttl: Duration, stale: StaleRules) -> Optio
 /// step after it builds a response.
 const UNIT: Duration = Duration::from_secs(2);
 
+fn swap_case(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_ascii_lowercase() {
+                c.to_ascii_uppercase()
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// a part of a URI that matches `pattern`, and a second that is the same,
+/// differs only in the case of its letters, or is drawn afresh.
+fn related(pattern: &'static str) -> impl Strategy<Value = (String, String)> {
+    pattern.prop_flat_map(move |first| {
+        let second = prop_oneof![
+            2 => Just(first.clone()),
+            2 => Just(swap_case(&first)),
+            1 => pattern,
+        ];
+        (Just(first), second)
+    })
+}
+
 proptest! {
     #[test]
     fn primary_key_ignores_case_in_scheme_and_host_only(
-        scheme_1 in "(http|HTTP|https|Https)",
-        host_1 in "[aAb]\\.(example|EXAMPLE)(:8080)?",
-        path_1 in "/[aAb]{0,2}(\\?[xX]=[12]?)?",
-        scheme_2 in "(http|HTTP|https|Https)",
-        host_2 in "[aAb]\\.(example|EXAMPLE)(:8080)?",
-        path_2 in "/[aAb]{0,2}(\\?[xX]=[12]?)?",
+        (scheme_1, scheme_2) in related("(http|HTTP|https|Https)"),
+        (host_1, host_2) in related("[aAb]\\.(example|EXAMPLE)(:8080)?"),
+        (path_1, path_2) in related("/[aAb]{0,2}(\\?[xX]=[12]?)?"),
     ) {
         let stored_under = PrimaryKey::new(&scheme_1, &host_1, &path_1);
         let asked_for = PrimaryKey::new(&scheme_2, &host_2, &path_2);
@@ -788,7 +810,11 @@ proptest! {
     }
 
     #[test]
-    fn a_request_max_age_is_met_only_by_a_younger_response(age in 1u64..60, max_age in 0u64..60) {
+    fn a_request_max_age_is_met_only_by_a_response_no_older(age in 1u64..60, max_age in 0u64..60) {
+        // a response stored at exactly the limit is past it as soon as the
+        // clock moves, so that case has no fixed answer
+        prop_assume!(age != max_age);
+        let started = Instant::now();
         let store = store();
         let age_text = age.to_string();
         let response = header_map(&[("cache-control", "max-age=1000"), ("age", age_text.as_str())]);
@@ -797,6 +823,8 @@ proptest! {
 
         let limited = store.lookup(&page(), &request, Some(Duration::from_secs(max_age)));
         let unlimited = store.lookup(&page(), &request, None);
+        // the limits are whole seconds apart from the stored age
+        prop_assume!(started.elapsed() < Duration::from_secs(1));
 
         prop_assert_eq!(matches!(limited, Some(Lookup::Fresh(_))), age < max_age);
         prop_assert!(matches!(unlimited, Some(Lookup::Fresh(_))));
@@ -815,18 +843,25 @@ proptest! {
             if_error: UNIT * if_error,
             must_revalidate,
         };
+        let built = Instant::now();
         let response = stored_response(UNIT * elapsed, UNIT * ttl, stale);
         prop_assume!(response.is_some());
         let response = response.unwrap();
 
+        let fresh = response.is_fresh();
+        let while_revalidating = response.may_serve_while_revalidating();
+        let on_error = response.may_serve_on_error();
+        // the response was built half a step from every boundary
+        prop_assume!(built.elapsed() < UNIT / 2);
+
         let stale_for = elapsed.checked_sub(ttl);
-        prop_assert_eq!(response.is_fresh(), stale_for.is_none());
+        prop_assert_eq!(fresh, stale_for.is_none());
         prop_assert_eq!(
-            response.may_serve_while_revalidating(),
+            while_revalidating,
             !must_revalidate && stale_for.is_some_and(|s| s < while_revalidate)
         );
         prop_assert_eq!(
-            response.may_serve_on_error(),
+            on_error,
             !must_revalidate && stale_for.is_some_and(|s| s < if_error)
         );
     }

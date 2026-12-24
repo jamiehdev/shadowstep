@@ -7,7 +7,6 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::select;
 use std::sync::LazyLock;
-use tempfile::TempDir;
 
 /// the hop-by-hop fields of RFC 9110 sections 7.6.1 and 11.7, and `Trailer`.
 const HOP_BY_HOP: [&str; 9] = [
@@ -38,7 +37,29 @@ const REWRITTEN: [&str; 2] = ["content-length", CACHE_STATUS];
 const ORIGIN_HOST: &str = "origin.internal:8081";
 const CLIENT: &str = "192.0.2.7";
 
-static STATE: LazyLock<(web::Data<AppState>, TempDir)> = LazyLock::new(|| {
+/// the request headers through which a client can claim another address,
+/// host, scheme or path, listed here apart from the lists the proxy uses.
+const CLIENT_CLAIMS: [&str; 15] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "x-forwarded-prefix",
+    "x-forwarded-uri",
+    "x-host",
+    "x-forwarded-scheme",
+    "x-original-host",
+    "front-end-https",
+    "x-real-ip",
+    "x-original-url",
+    "x-rewrite-url",
+];
+
+/// state for `upstream_request`, which reads only the origin URL, so the
+/// asset directory need not outlive `build_state`.
+static STATE: LazyLock<web::Data<AppState>> = LazyLock::new(|| {
     let assets = tempfile::tempdir().unwrap();
     let config = Config {
         origin_url: format!("http://{ORIGIN_HOST}/base/"),
@@ -52,7 +73,7 @@ static STATE: LazyLock<(web::Data<AppState>, TempDir)> = LazyLock::new(|| {
         upstream_timeout_seconds: 30,
         metrics_addr: None,
     };
-    (crate::build_state(&config).unwrap(), assets)
+    crate::build_state(&config).unwrap()
 });
 
 fn any_case(names: Vec<&'static str>) -> impl Strategy<Value = String> {
@@ -164,38 +185,35 @@ proptest! {
 
     #[test]
     fn the_origin_request_carries_only_the_proxys_forwarding_fields(
-        claims in vec((0..CLIENT_FORWARDING_HEADERS.len() + URL_OVERRIDE_HEADERS.len(), any::<bool>(), "[a-z0-9.]{1,12}"), 0..8),
+        claims in vec((any_case(CLIENT_CLAIMS.to_vec()), "[a-z0-9.]{1,12}"), 0..8),
         host in "[a-z]{1,8}\\.example(:8443)?",
         path in "/[a-z]{0,6}(\\?q=[a-z]{0,3})?",
     ) {
-        let untrusted: Vec<HeaderName> = CLIENT_FORWARDING_HEADERS.into_iter().chain(URL_OVERRIDE_HEADERS).collect();
         let peer = format!("{CLIENT}:50000").parse().unwrap();
         let mut request = TestRequest::get()
             .uri(&path)
             .insert_header(("host", host.clone()))
             .insert_header(("accept", "text/html"))
             .peer_addr(peer);
-        for (index, upper, value) in &claims {
-            let name = untrusted[*index].as_str();
-            let name = if *upper { name.to_ascii_uppercase() } else { name.to_owned() };
-            request = request.append_header((name, value.clone()));
+        for (name, value) in &claims {
+            request = request.append_header((name.clone(), value.clone()));
         }
         let request = request.to_http_request();
         let client = ClientInfo::from_request(&request);
 
-        let (sent, target) = upstream_request(&request, &STATE.0, &client, &path).unwrap();
+        let (sent, target) = upstream_request(&request, &STATE, &client, &path).unwrap();
 
         prop_assert_eq!(target.to_string(), format!("http://{ORIGIN_HOST}/base{path}"));
         prop_assert_eq!(sent_values(&sent, "host"), [ORIGIN_HOST]);
         prop_assert_eq!(sent_values(&sent, "accept"), ["text/html"]);
-        for name in untrusted {
-            let expected = match name.as_str() {
+        for name in CLIENT_CLAIMS {
+            let expected = match name {
                 "x-forwarded-for" => vec![CLIENT.to_owned()],
                 "x-forwarded-proto" => vec!["http".to_owned()],
                 "x-forwarded-host" => vec![host.clone()],
                 _ => Vec::new(),
             };
-            prop_assert_eq!(sent_values(&sent, name.as_str()), expected, "{}", name);
+            prop_assert_eq!(sent_values(&sent, name), expected, "{}", name);
         }
     }
 
@@ -214,7 +232,7 @@ proptest! {
         let request = request.to_http_request();
         let client = ClientInfo::from_request(&request);
 
-        let (sent, _) = upstream_request(&request, &STATE.0, &client, "/page").unwrap();
+        let (sent, _) = upstream_request(&request, &STATE, &client, "/page").unwrap();
 
         let listed = listed(&connection);
         for name in END_TO_END {
