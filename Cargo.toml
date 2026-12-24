@@ -37,6 +37,7 @@ strip = true
 
 [dev-dependencies]
 actix-http = "3"
+proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
 wiremock = "0.6.5"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }

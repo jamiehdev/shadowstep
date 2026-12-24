@@ -844,6 +844,9 @@ fn http_date(value: &HeaderValue) -> Option<SystemTime> {
 }
 
 #[cfg(test)]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
