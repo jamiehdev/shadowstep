@@ -31,6 +31,9 @@ use crate::forwarded::{ClientInfo, CLIENT_FORWARDING_HEADERS, URL_OVERRIDE_HEADE
 use crate::metrics::{self, OriginFailure, OriginKind, Route};
 use crate::AppState;
 
+#[cfg(test)]
+mod properties;
+
 const CACHE_STATUS: &str = "x-shadowstep-cache";
 
 type BodyError = Box<dyn std::error::Error + Send + Sync>;

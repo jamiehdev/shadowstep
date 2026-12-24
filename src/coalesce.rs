@@ -84,6 +84,9 @@ impl Waiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+    use proptest::collection::vec;
+    use proptest::prelude::*;
     use std::time::Duration;
 
     fn lead(flights: &Flights<&'static str>, key: &'static str) -> FlightGuard<&'static str> {
@@ -150,5 +153,66 @@ mod tests {
         assert!(matches!(flights.join("a", false), Join::Alone));
         let _guard = lead(&flights, "a");
         assert!(matches!(flights.join("a", false), Join::Follow(_)));
+    }
+
+    /// one step of a generated history of requests for a few keys.
+    #[derive(Clone, Debug)]
+    enum Step {
+        /// a request arrives for the key
+        Join { key: u8, may_lead: bool },
+        /// the key's leader finishes or is cancelled
+        EndFlight { key: u8 },
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            (0u8..3, any::<bool>()).prop_map(|(key, may_lead)| Step::Join { key, may_lead }),
+            (0u8..3).prop_map(|key| Step::EndFlight { key }),
+        ]
+    }
+
+    /// a follower and the flight it joined, counted per key from 0.
+    struct Follower {
+        key: u8,
+        flight: usize,
+        waiter: Waiter,
+    }
+
+    proptest! {
+        #[test]
+        fn a_key_has_one_leader_and_its_followers_wait_for_exactly_that_flight(
+            steps in vec(step(), 0..40),
+        ) {
+            let flights = Flights::default();
+            let mut leaders: HashMap<u8, FlightGuard<u8>> = HashMap::new();
+            let mut ended = [0usize; 3];
+            let mut followers = Vec::new();
+            for step in steps {
+                match step {
+                    Step::Join { key, may_lead } => match flights.join(key, may_lead) {
+                        Join::Lead(guard) => {
+                            prop_assert!(may_lead && !leaders.contains_key(&key));
+                            leaders.insert(key, guard);
+                        }
+                        Join::Follow(waiter) => {
+                            prop_assert!(leaders.contains_key(&key));
+                            let flight = ended[usize::from(key)];
+                            followers.push(Follower { key, flight, waiter });
+                        }
+                        Join::Alone => prop_assert!(!may_lead && !leaders.contains_key(&key)),
+                    },
+                    Step::EndFlight { key } => {
+                        if leaders.remove(&key).is_some() {
+                            ended[usize::from(key)] += 1;
+                        }
+                    }
+                }
+            }
+
+            for Follower { key, flight, waiter } in followers {
+                let released = waiter.wait().now_or_never().is_some();
+                prop_assert_eq!(released, flight < ended[usize::from(key)]);
+            }
+        }
     }
 }
